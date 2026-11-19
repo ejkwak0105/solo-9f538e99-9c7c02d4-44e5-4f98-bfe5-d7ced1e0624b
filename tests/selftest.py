@@ -49,6 +49,10 @@ env.update(
     UPSTREAM_TIMEOUT="2",
     DEFAULT_IP="192.0.2.10",
     DEFAULT_DELAY="3",
+    # Force every upstream query to reuse one DNS transaction ID: correlation
+    # must still work purely through the resolver-assigned qid.
+    UPSTREAM_FIXED_ID="0x1234",
+    LATE_WATCH="8",
     PYTHONPATH=ROOT,
     PYTHONUNBUFFERED="1",
 )
@@ -119,17 +123,32 @@ def clear_cache() -> None:
 
 def dns_query() -> tuple[int, list[tuple], str | None]:
     """Returns (rcode, [(type, data, ttl)], source)."""
+    rc, ans, src, _qid = dns_query_ex()
+    return rc, ans, src
+
+
+def dns_query_ex() -> tuple[int, list[tuple], str | None, str | None]:
+    """Same as dns_query, plus the resolver-assigned correlation id."""
     q = DNSRecord.question(DOMAIN, "A")
     data = q.send("127.0.0.1", RES_PORT, timeout=8)
     rep = DNSRecord.parse(data)
     answers = [(QTYPE[rr.rtype], str(rr.rdata), rr.ttl) for rr in rep.rr]
     src = None
+    qid = None
     for rr in rep.ar:
         if rr.rtype == QTYPE.TXT:
             txt = str(rr.rdata).strip('"')
             if txt.startswith("source="):
                 src = txt.split("=", 1)[1].split()[0]
-    return rep.header.rcode, answers, src
+            elif txt.startswith("qid="):
+                qid = txt.split("=", 1)[1].split()[0]
+    return rep.header.rcode, answers, src, qid
+
+
+def chain(qid: str) -> dict:
+    with urllib.request.urlopen(
+            f"http://127.0.0.1:{WEB_PORT}/api/chain/{qid}", timeout=5) as r:
+        return json.load(r)
 
 
 def check(name: str, cond: bool, info: str = "") -> None:
@@ -331,6 +350,141 @@ def main() -> int:
             check("F5 非法模式被拒绝", False)
         except urllib.error.HTTPError as e:
             check("F5 非法模式被拒绝", e.code == 400)
+
+        # -- G. per-query correlation id across both sides -------------------
+        print("G. 查询编号贯通两侧、并发同名不串链", flush=True)
+        set_mode("a", "192.0.2.70")
+        clear_cache()
+        rc, ans, src, qid = dns_query_ex()
+        check("G1 解析器为真实查询分配编号并随答复带回",
+              bool(qid) and src == "upstream", f"qid={qid} src={src}")
+        c = chain(qid)
+        check("G2 编号可查到解析器结论与回源决策",
+              bool(c["resolver"]) and c["resolver"][0]["rcode"] == "NOERROR"
+              and c["resolver"][0]["decision"] == "upstream-fetch"
+              and c["resolver"][0]["upstream"] == 1,
+              f"resolver={c['resolver']}")
+        check("G3 权威端在同一编号下记录实际请求与应答",
+              len(c["auth"]) == 1 and c["auth"][0]["action"] == "answered"
+              and c["auth"][0]["rcode"] == "NOERROR"
+              and c["auth"][0]["dns_id"] == 0x1234
+              and "192.0.2.70" in (c["auth"][0]["answers"] or ""),
+              f"auth={c['auth']}")
+        check("G4 两侧证据齐全 -> 完整",
+              c["evidence"]["complete"] and c["evidence"]["resolver"] == "present"
+              and c["evidence"]["auth"] == "present")
+
+        # cache hit: no upstream -> auth side legitimately absent
+        rc, ans, src, qid2 = dns_query_ex()
+        check("G5 缓存命中编号不同且不回源", qid2 and qid2 != qid
+              and src == "cache-fresh", f"{qid} vs {qid2} src={src}")
+        c2 = chain(qid2)
+        check("G6 缓存直答不要求权威端记录，仍判为完整",
+              not c2["auth"] and c2["evidence"]["auth"] == "not-expected"
+              and c2["evidence"]["complete"], f"ev={c2['evidence']}")
+
+        # concurrent same-name burst from the console, fixed DNS ID upstream
+        set_mode("a", "192.0.2.71")
+        clear_cache()  # force every burst member to consider an upstream fetch
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{WEB_PORT}/api/query/burst",
+            data=json.dumps({"count": 6}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=30) as r:
+            burst = json.load(r)
+        results = [x for x in burst["results"] if x["ok"]]
+        qids = [x["qid"] for x in results if x["qid"]]
+        check("G7 并发 6 次同名查询各自带回编号且互不相同",
+              len(results) == 6 and len(set(qids)) == 6,
+              f"qids={qids}")
+        chains = [chain(q) for q in qids]
+        auth_rows = [a for c in chains for a in c["auth"]]
+        check("G8 每个并发链路只含自己的权威端请求（DNS ID 全都相同也不串链）",
+              all(len(c["auth"]) <= 1 for c in chains)
+              and all(len(c["resolver"]) == 1 for c in chains)
+              and bool(auth_rows)
+              and {a["dns_id"] for a in auth_rows} == {0x1234}
+              and all(any(a["qid"] == c["qid"] for a in c["auth"])
+                      for c in chains if c["auth"]),
+              f"auth_counts={[len(c['auth']) for c in chains]} "
+              f"dns_ids={[a['dns_id'] for a in auth_rows]}")
+
+        # -- H. late answer after timeout keeps the original conclusion ------
+        print("H. 权威端超时后才回包：原结论保留并另记迟到事件", flush=True)
+        set_mode("a", "192.0.2.80")
+        clear_cache()
+        rc, ans, src, _ = dns_query_ex()
+        assert rc == 0 and src == "upstream", f"setup failed: {rc} {src}"
+        set_mode("delay", "192.0.2.80", 3.0)  # > UPSTREAM_TIMEOUT=2s
+        time.sleep(5.5)  # fresh A expires; next query times out upstream
+        rc, ans, src, qidL = dns_query_ex()
+        check("H1 超时后按原结论答复（stale），编号随答复带回",
+              rc == 0 and src == "cache-stale" and bool(qidL),
+              f"rcode={rc} src={src} qid={qidL}")
+        time.sleep(1.8)  # the delayed upstream answer has now landed
+        cL = chain(qidL)
+        late_auth = [a for a in cL["auth"] if a["late"]]
+        kinds = {e["kind"] for e in cL["events"]}
+        check("H2 权威端记录迟到应答（时间戳/延迟可查）",
+              bool(late_auth) and late_auth[0]["delay_s"] >= 2.5,
+              f"auth={late_auth}")
+        check("H3 原答复结论未被迟到应答改写（仍 cache-stale/NOERROR）",
+              cL["resolver"] and cL["resolver"][0]["source"] == "cache-stale"
+              and cL["resolver"][0]["rcode"] == "NOERROR"
+              and cL["evidence"]["complete"], f"resolver={cL['resolver']}")
+        check("H4 页面链路另记迟到事件（解析器侧观察到迟到包）",
+              "late-answer-sent" in kinds and "late-answer-received" in kinds,
+              f"kinds={kinds}")
+        get_cache_row = get_cache()
+        check("H5 迟到应答未污染缓存（旧值/时间戳不变）",
+              get_cache_row["a_record"] == "192.0.2.80",
+              f"cache={get_cache_row}")
+        set_mode("timeout")
+
+        # -- I. missing evidence is flagged, not treated as "did not happen" -
+        print("I. 记录缺失标为证据不完整", flush=True)
+        conn = sqlite3.connect(DB, timeout=15)
+        orphan = "q" + "0" * 11
+        conn.execute(
+            "INSERT INTO query_log(ts, qname, qtype, qid, client, status,"
+            " upstream, upstream_state) VALUES (?, ?, 'A', ?, 'test:1',"
+            " 'done', 1, 'timeout')",
+            (time.time(), DOMAIN + ".", orphan),
+        )
+        conn.commit()
+        conn.close()
+        cI = chain(orphan)
+        check("I1 解析器有回源但权威端无记录 -> 标证据不完整",
+              cI["evidence"]["auth"] == "missing"
+              and not cI["evidence"]["complete"]
+              and any("不能据此认定" in n for n in cI["evidence"]["notes"]),
+              f"ev={cI['evidence']}")
+
+        checked = 0
+        stalled = "q" + "1" * 11
+        conn = sqlite3.connect(DB, timeout=15)
+        conn.execute(
+            "INSERT INTO query_log(ts, qname, qtype, qid, client, rcode, source,"
+            " decision, upstream, upstream_state, status) VALUES"
+            " (?, ?, 'A', ?, 'test:1', 'NOERROR', 'cache-stale', 'serve-stale',"
+            " 1, 'timeout', 'done')",
+            (time.time(), DOMAIN + ".", stalled),
+        )
+        conn.execute(
+            "INSERT INTO auth_log(ts, qname, qtype, mode, action, qid, dns_id,"
+            " client, status) VALUES (?, ?, 'A', 'delay', 'received', ?, 4660,"
+            " 'test:2', 'received')",
+            (time.time(), DOMAIN + ".", stalled),
+        )
+        conn.commit()
+        conn.close()
+        cI2 = chain(stalled)
+        check("I2 权威端记录未完成 -> 标记录不完整而非未发生",
+              cI2["evidence"]["auth"] == "incomplete"
+              and not cI2["evidence"]["complete"]
+              and any("未完成" in n for n in cI2["evidence"]["notes"]),
+              f"ev={cI2['evidence']}")
+        checked = 1
     finally:
         for name in list(procs):
             stop(name)

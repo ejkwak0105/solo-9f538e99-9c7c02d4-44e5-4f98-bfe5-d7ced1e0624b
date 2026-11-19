@@ -14,6 +14,7 @@ services:
       DB_PATH: /data/app.db
       FIXED_DOMAIN: service.example
       AUTH_PORT: "5354"
+      UPSTREAM_TIMEOUT: "2" # used only to flag replies as late (drill metric)
     volumes:
       - dnsdata:/data
     restart: unless-stopped
@@ -30,6 +31,7 @@ services:
       FRESH_TTL: "5"        # successful answers are fresh for 5s
       STALE_WINDOW: "20"    # stale A usable at most 20s past expiry
       UPSTREAM_TIMEOUT: "2" # seconds waiting for the authoritative endpoint
+      LATE_WATCH: "30"      # keep watching for a reply after that timeout
     ports:
       - "5353:5353/udp"
     volumes:
